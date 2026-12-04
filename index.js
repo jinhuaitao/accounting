@@ -1313,6 +1313,7 @@ export default {
               net: fromCents(cur.incomeCents - cur.expenseCents),
               count: cur.count,
               expenseCount: cur.expenseCount,
+              avgDailyIncome: Math.round(cur.incomeCents / elapsedDays) / 100,
               avgDailyExpense: Math.round(cur.expenseCents / elapsedDays) / 100,
               avgTicket: cur.expenseCount ? Math.round(cur.expenseCents / cur.expenseCount) / 100 : 0,
               savingRate: cur.incomeCents > 0
@@ -2066,20 +2067,20 @@ export default {
           <div id="analyticsPanel" class="analytics-panel">
               <div class="kpi-grid">
                   <div class="kpi">
-                      <div class="kpi-label">日均支出</div>
-                      <div class="kpi-value" id="kpiAvgDaily">¥0.00</div>
+                      <div class="kpi-label">日均收入</div>
+                      <div class="kpi-value" id="kpiAvgDailyIncome">¥0.00</div>
                   </div>
                   <div class="kpi">
                       <div class="kpi-label">单笔均值</div>
                       <div class="kpi-value" id="kpiAvgTicket">¥0.00</div>
                   </div>
                   <div class="kpi">
-                      <div class="kpi-label">结余率</div>
-                      <div class="kpi-value" id="kpiSavingRate">—</div>
+                      <div class="kpi-label">日均支出</div>
+                      <div class="kpi-value" id="kpiAvgDaily">¥0.00</div>
                   </div>
                   <div class="kpi">
-                      <div class="kpi-label">支出环比</div>
-                      <div class="kpi-value" id="kpiCompare">—</div>
+                      <div class="kpi-label">结余率</div>
+                      <div class="kpi-value" id="kpiSavingRate">—</div>
                   </div>
               </div>
   
@@ -2469,23 +2470,13 @@ export default {
           function renderAnalytics(d) {
               if (!d || !d.totals) return;
 
+              document.getElementById('kpiAvgDailyIncome').textContent = fmtMoney(d.totals.avgDailyIncome);
               document.getElementById('kpiAvgDaily').textContent = fmtMoney(d.totals.avgDailyExpense);
               document.getElementById('kpiAvgTicket').textContent = fmtMoney(d.totals.avgTicket);
 
               const sr = d.totals.savingRate;
               document.getElementById('kpiSavingRate').textContent =
                   sr === null || sr === undefined ? '—' : (Math.round(sr * 1000) / 10) + '%';
-
-              const cmp = document.getElementById('kpiCompare');
-              const delta = d.compare ? d.compare.expenseDelta : null;
-              if (delta === null || delta === undefined) {
-                  cmp.textContent = '—';
-                  cmp.className = 'kpi-value';
-              } else {
-                  const pct = Math.round(delta * 1000) / 10;
-                  cmp.textContent = (pct > 0 ? '↑ ' : pct < 0 ? '↓ ' : '') + Math.abs(pct) + '%';
-                  cmp.className = 'kpi-value ' + (pct > 0 ? 'up' : pct < 0 ? 'down' : '');
-              }
 
               const rangeEl = document.getElementById('analyticsRange');
               if (rangeEl) rangeEl.textContent = d.range.from.slice(5) + ' ~ ' + d.range.effectiveTo.slice(5);
