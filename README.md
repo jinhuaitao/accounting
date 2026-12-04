@@ -335,6 +335,9 @@ iOS 需要在 Safari 里「添加到主屏幕」。
 - Cookie 带 `HttpOnly` + `SameSite=Strict` + `Secure`
 - 所有用户输入经过 HTML 转义；账单字段有长度上限
 - 每个用户的数据按 `userId` 隔离在独立 R2 对象中，删除时校验归属
+- 账单写入使用 **R2 ETag 条件写（If-Match）**：并发记账时若发现期间有其他人改过，
+  会重新读取最新数据后再写入并重试，避免「后写覆盖先写」丢账
+- 所有统计口径统一按**北京时间（UTC+8）**归集，不依赖运行时区
 - 响应头包含 CSP、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`
 - Service Worker **不缓存任何 `/api/` 响应**，避免同一设备换账号后读到上一个人的账单
 - 路由守卫对 API 返回 **401 JSON**、对页面返回 **302 + Location**（不会把 HTML 塞给 fetch）

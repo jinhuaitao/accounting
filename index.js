@@ -326,14 +326,61 @@ export default {
       const r2Key = `transactions_${userId}.json`;
       const object = await env.ACCOUNTING_BUCKET.get(r2Key);
       if (object !== null) {
-          try { return await object.json(); } catch (e) { return []; }
+          try {
+              const data = await object.json();
+              return Array.isArray(data) ? data : [];
+          } catch (e) { return []; }
       }
       return [];
   }
-  
-  async function saveTransactionsToR2(env, userId, data) {
+
+  // 写入必须原子化。
+  // 旧实现是「整体读出 → 修改 → 整体写回」，手机和电脑同时记一笔时，
+  // 后写的一方会用自己读到的旧数组覆盖，先写的那笔静默消失（R2 没有事务）。
+  // 这里改用带 ETag 的条件写（If-Match）：写入失败说明期间有人改过，
+  // 重新读取最新数据后再改一次，最多重试 WRITE_MAX_RETRIES 次。
+  const WRITE_MAX_RETRIES = 5;
+
+  async function mutateTransactions(env, userId, mutate) {
       const key = `transactions_${userId}.json`;
-      await env.ACCOUNTING_BUCKET.put(key, JSON.stringify(data));
+
+      for (let attempt = 0; attempt < WRITE_MAX_RETRIES; attempt++) {
+          const object = await env.ACCOUNTING_BUCKET.get(key);
+          let data = [];
+          let etag = null;
+
+          if (object !== null) {
+              etag = object.etag;
+              try {
+                  const parsed = await object.json();
+                  data = Array.isArray(parsed) ? parsed : [];
+              } catch (e) { data = []; }
+          }
+
+          const next = mutate(data.slice());
+
+          // 已存在 → 只有 ETag 未变才写；不存在 → 只在仍然不存在时创建
+          const onlyIf = etag ? { etagMatches: etag } : { etagDoesNotMatch: '*' };
+
+          let written = null;
+          try {
+              written = await env.ACCOUNTING_BUCKET.put(key, JSON.stringify(next), { onlyIf });
+          } catch (e) {
+              // 部分环境不支持 If-None-Match: *，首次写入退化为无条件写
+              if (!etag) {
+                  written = await env.ACCOUNTING_BUCKET.put(key, JSON.stringify(next));
+              } else {
+                  throw e;
+              }
+          }
+
+          if (written !== null) return next;
+
+          // 条件不满足：别人抢先改了，退避后重读重试
+          await new Promise(r => setTimeout(r, 20 * (attempt + 1) + Math.random() * 30));
+      }
+
+      throw new Error('DATA_CONFLICT');
   }
   
   // --- API 处理逻辑 ---
@@ -595,26 +642,37 @@ export default {
             description: sanitize(String(rawTx.description || '').slice(0, 200))
         };
         
-        const transactions = await getTransactionsFromR2(env, userId);
-        transactions.push(transaction);
-        await saveTransactionsToR2(env, userId, transactions);
-        return new Response(JSON.stringify(transactions), { status: 201, headers: { 'Content-Type': 'application/json' } });
+        let updatedTransactions;
+        try {
+          updatedTransactions = await mutateTransactions(env, userId, list => {
+            list.push(transaction);
+            return list;
+          });
+        } catch (e) {
+          return new Response(JSON.stringify({ error: '数据正在被修改，请稍后重试' }), { status: 503, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response(JSON.stringify(updatedTransactions), { status: 201, headers: { 'Content-Type': 'application/json' } });
       }
     }
   
     if (path.startsWith('/api/transactions/') && method === 'DELETE') {
       const transactionId = path.split('/').pop();
-      const transactions = await getTransactionsFromR2(env, userId);
-      const filteredTransactions = transactions.filter(t => t.id !== transactionId);
-      await saveTransactionsToR2(env, userId, filteredTransactions);
+      let filteredTransactions;
+      try {
+        filteredTransactions = await mutateTransactions(env, userId, list => list.filter(t => t.id !== transactionId));
+      } catch (e) {
+        return new Response(JSON.stringify({ error: '数据正在被修改，请稍后重试' }), { status: 503, headers: { 'Content-Type': 'application/json' } });
+      }
       return new Response(JSON.stringify(filteredTransactions), { headers: { 'Content-Type': 'application/json' } });
     }
   
     if (path === '/api/daily_balance') {
         const transactions = await getTransactionsFromR2(env, userId);
         const url = new URL(request.url);
-        const targetYear = parseInt(url.searchParams.get('year') || new Date().getFullYear());
-        const targetMonth = parseInt(url.searchParams.get('month') || new Date().getMonth() + 1);
+        // 默认年月取北京时间，避免月初/年初的 UTC 偏移导致查错月份
+        const nowBjt = bjtParts(Date.now());
+        const targetYear = parseInt(url.searchParams.get('year') || nowBjt.year, 10);
+        const targetMonth = parseInt(url.searchParams.get('month') || nowBjt.month, 10);
         const dailyBalances = calculateDailyBalances(transactions, targetYear, targetMonth);
         return new Response(JSON.stringify(dailyBalances), { headers: { 'Content-Type': 'application/json' } });
     }
@@ -622,7 +680,7 @@ export default {
     if (path === '/api/monthly_balance') {
       const transactions = await getTransactionsFromR2(env, userId);
       const url = new URL(request.url);
-      const targetYear = parseInt(url.searchParams.get('year') || new Date().getFullYear());
+      const targetYear = parseInt(url.searchParams.get('year') || bjtParts(Date.now()).year, 10);
       const monthlyBalances = calculateMonthlyNetFlow(transactions, targetYear);
       return new Response(JSON.stringify(monthlyBalances), { headers: { 'Content-Type': 'application/json' } });
     }
@@ -644,41 +702,55 @@ export default {
     return new Response('Not Found', { status: 404 });
   }
   
-  // --- 计算逻辑 (不变) ---
+  // --- 统计口径：统一按北京时间（UTC+8）---
+  // Workers 运行时时区固定为 UTC，直接调用 getDate() / getMonth() 取到的都是 UTC 值，
+  // 会让北京时间 00:00–08:00 的账被算到前一天，周 / 月 / 年的边界也整体早 8 小时。
+  // 因此所有「这笔账属于哪一天 / 哪一月」的判断，都必须先转成 BJT 再取值。
+  const BJT_OFFSET = 8 * 60 * 60 * 1000;
+  const DAY_MS = 86400000;
+
+  function bjtParts(input) {
+      const ms = typeof input === 'number' ? input : Date.parse(input);
+      const d = new Date(ms + BJT_OFFSET);
+      return {
+          year: d.getUTCFullYear(),
+          month: d.getUTCMonth() + 1,
+          day: d.getUTCDate(),
+          weekday: d.getUTCDay(),   // 0 = 周日
+          dateKey: d.toISOString().slice(0, 10)
+      };
+  }
+
+  // 北京时间某天 00:00 对应的绝对时刻（毫秒），用于区间过滤
+  function bjtMidnightMs(year, month, day) {
+      return Date.UTC(year, month - 1, day) - BJT_OFFSET;
+  }
+
   function calculateDailyBalances(transactions, targetYear, targetMonth) {
-      const monthlyTransactions = transactions.filter(t => {
-          const d = new Date(t.timestamp);
-          return d.getFullYear() === targetYear && d.getMonth() === targetMonth - 1; 
-      }).sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
-  
-      const now = new Date();
-      const BJT_OFFSET = 8 * 60 * 60 * 1000;
-      const utcNowMs = now.getTime();
-      const BJT_Date = new Date(utcNowMs + BJT_OFFSET);
-      
-      if (targetYear > BJT_Date.getUTCFullYear() || (targetYear === BJT_Date.getUTCFullYear() && targetMonth > BJT_Date.getUTCMonth() + 1)) {
+      const now = bjtParts(Date.now());
+
+      if (targetYear > now.year || (targetYear === now.year && targetMonth > now.month)) {
           return [];
       }
-  
-      const daysInMonth = new Date(targetYear, targetMonth, 0).getDate();
-      const dailyData = [];
-      const maxDay = daysInMonth; 
-  
+
+      // 以 BJT 的「日」为键归集，避免 0-8 点的账被算到前一天
       const dailyNetFlows = {};
-      monthlyTransactions.forEach(t => {
-          const d = new Date(t.timestamp);
-          const day = d.getDate();
+      transactions.forEach(t => {
+          const p = bjtParts(t.timestamp);
+          if (p.year !== targetYear || p.month !== targetMonth) return;
           const amount = parseFloat(t.amount);
+          if (!Number.isFinite(amount)) return;
           const netAmount = t.type === 'income' ? amount : -amount;
-          
-          dailyNetFlows[day] = (dailyNetFlows[day] || 0) + netAmount;
+          dailyNetFlows[p.day] = (dailyNetFlows[p.day] || 0) + netAmount;
       });
-  
-      for (let day = 1; day <= maxDay; day++) {
+
+      const daysInMonth = new Date(Date.UTC(targetYear, targetMonth, 0)).getUTCDate();
+      const dailyData = [];
+      for (let day = 1; day <= daysInMonth; day++) {
           const dateKey = `${targetYear}-${String(targetMonth).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
           let dailyAmount = dailyNetFlows[day] || 0;
-          if (targetYear === BJT_Date.getUTCFullYear() && targetMonth === BJT_Date.getUTCMonth() + 1) {
-              if (day > BJT_Date.getUTCDate()) { dailyAmount = 0; }
+          if (targetYear === now.year && targetMonth === now.month && day > now.day) {
+              dailyAmount = 0;
           }
           dailyData.push({ day: day, date: dateKey, balance: dailyAmount });
       }
@@ -686,79 +758,58 @@ export default {
   }
   
   function calculateMonthlyNetFlow(transactions, targetYear) {
-      const now = new Date();
-      const BJT_OFFSET = 8 * 60 * 60 * 1000;
-      const utcNowMs = now.getTime();
-      const BJT_Date = new Date(utcNowMs + BJT_OFFSET);
-  
-      const currentYear = BJT_Date.getUTCFullYear();
-      const currentMonth = BJT_Date.getUTCMonth() + 1;
-  
-      if (targetYear > currentYear) return [];
-  
+      const now = bjtParts(Date.now());
+      if (targetYear > now.year) return [];
+
       const monthlyNetFlows = {};
       transactions.forEach(t => {
-          const d = new Date(t.timestamp);
-          const year = d.getFullYear();
-          const month = d.getMonth() + 1;
-          
-          if (year === targetYear) {
-              const amount = parseFloat(t.amount);
-              const netAmount = t.type === 'income' ? amount : -amount;
-              monthlyNetFlows[month] = (monthlyNetFlows[month] || 0) + netAmount;
-          }
+          const p = bjtParts(t.timestamp);
+          if (p.year !== targetYear) return;
+          const amount = parseFloat(t.amount);
+          if (!Number.isFinite(amount)) return;
+          const netAmount = t.type === 'income' ? amount : -amount;
+          monthlyNetFlows[p.month] = (monthlyNetFlows[p.month] || 0) + netAmount;
       });
-  
+
       const monthlyData = [];
       for (let month = 1; month <= 12; month++) {
           let monthlyAmount = monthlyNetFlows[month] || 0;
-          if (targetYear === currentYear) {
-              if (month > currentMonth) { monthlyAmount = 0; }
-          }
+          if (targetYear === now.year && month > now.month) monthlyAmount = 0;
           monthlyData.push({ month: month, balance: monthlyAmount });
       }
       return monthlyData;
   }
-  
+
   function calculateWeeklyNetFlow(transactions) {
-      const now = new Date();
-      const BJT_OFFSET = 8 * 60 * 60 * 1000;
-      const utcNowMs = now.getTime();
-      const BJT_Date = new Date(utcNowMs + BJT_OFFSET);
-  
-      let dayOfWeek = BJT_Date.getUTCDay(); 
-      let mondayOffset = dayOfWeek === 0 ? -6 : 1 - dayOfWeek; 
-      const startOfWeek = new Date(Date.UTC(BJT_Date.getUTCFullYear(), BJT_Date.getUTCMonth(), BJT_Date.getUTCDate() + mondayOffset));
-      
-      const formatDate = (d) => d.toISOString().substring(0, 10);
-      const todayKey = formatDate(BJT_Date);
-      
+      const now = bjtParts(Date.now());
+      const mondayOffset = now.weekday === 0 ? -6 : 1 - now.weekday;
+      // 以 BJT 的周一 00:00 为起点，再逐日推算 dateKey
+      const startMs = Date.UTC(now.year, now.month - 1, now.day + mondayOffset);
+
       const dayLabels = ['一', '二', '三', '四', '五', '六', '日'];
       const dataPoints = [];
-  
+
       for (let i = 0; i < 7; i++) {
-          const date = new Date(startOfWeek);
-          date.setUTCDate(startOfWeek.getUTCDate() + i);
-          dataPoints.push({ day: dayLabels[i], date: date, balance: 0, dateKey: formatDate(date) });
+          const dateKey = new Date(startMs + i * DAY_MS).toISOString().slice(0, 10);
+          dataPoints.push({ day: dayLabels[i], dateKey: dateKey, balance: 0 });
       }
-  
-      const dailyNetFlows = {};
+
       const weekStartKey = dataPoints[0].dateKey;
       const weekEndKey = dataPoints[6].dateKey;
-  
+
+      const dailyNetFlows = {};
       transactions.forEach(t => {
-          const d = new Date(t.timestamp);
-          const transactionDateKey = formatDate(d);
-          if (transactionDateKey >= weekStartKey && transactionDateKey <= weekEndKey) {
-              const amount = parseFloat(t.amount);
-              const netAmount = t.type === 'income' ? amount : -amount;
-              dailyNetFlows[transactionDateKey] = (dailyNetFlows[transactionDateKey] || 0) + netAmount;
-          }
+          const p = bjtParts(t.timestamp);
+          if (p.dateKey < weekStartKey || p.dateKey > weekEndKey) return;
+          const amount = parseFloat(t.amount);
+          if (!Number.isFinite(amount)) return;
+          const netAmount = t.type === 'income' ? amount : -amount;
+          dailyNetFlows[p.dateKey] = (dailyNetFlows[p.dateKey] || 0) + netAmount;
       });
-  
+
       return dataPoints.map(dataPoint => {
           let dailyAmount = dailyNetFlows[dataPoint.dateKey] || 0;
-          if (dataPoint.dateKey > todayKey) { dailyAmount = 0; }
+          if (dataPoint.dateKey > now.dateKey) dailyAmount = 0;
           return { day: dataPoint.day, balance: dailyAmount };
       });
   }
@@ -873,34 +924,31 @@ export default {
   }
   
   function calculateSummary(transactions, period = 'daily') {
-    let income = 0, expense = 0;
-    const now = new Date();
-    const BJT_OFFSET = 8 * 60 * 60 * 1000;
-    const utcNowMs = now.getTime();
-    const BJT_Ms = utcNowMs + BJT_OFFSET;
-    const BJT_Date = new Date(BJT_Ms);
-    const BJT_Midnight = new Date(BJT_Date.getUTCFullYear(), BJT_Date.getUTCMonth(), BJT_Date.getUTCDate());
-    const today = new Date(BJT_Midnight.getTime() - BJT_OFFSET);
-    
-    const dayOfWeek = now.getDay();
-    const mondayOffset = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
-    const startOfWeek = new Date(now.getFullYear(), now.getMonth(), now.getDate() + mondayOffset);
-    const thisWeek = new Date(startOfWeek.getFullYear(), startOfWeek.getMonth(), startOfWeek.getDate());
-    
-    const thisMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-    const thisYear = new Date(now.getFullYear(), 0, 1);
-    
-    const filtered = transactions.filter(t => {
-      const d = new Date(t.timestamp);
-      if (period === 'daily') return d.getTime() >= today.getTime(); 
-      if (period === 'weekly') return d.getTime() >= thisWeek.getTime();
-      if (period === 'monthly') return d.getTime() >= thisMonth.getTime();
-      if (period === 'yearly') return d.getTime() >= thisYear.getTime();
-      return true;
+    const now = bjtParts(Date.now());
+    const mondayOffset = now.weekday === 0 ? -6 : 1 - now.weekday;
+
+    // 四个周期的起点统一换算成「北京时间当天 00:00」的绝对时刻。
+    // 旧实现里 daily 用了 BJT 边界，weekly / monthly / yearly 却用 UTC 边界，
+    // 导致每月 1 日 00:00-08:00 的支出漏算进本月。
+    const boundaries = {
+      daily:   bjtMidnightMs(now.year, now.month, now.day),
+      weekly:  bjtMidnightMs(now.year, now.month, now.day + mondayOffset),
+      monthly: bjtMidnightMs(now.year, now.month, 1),
+      yearly:  bjtMidnightMs(now.year, 1, 1)
+    };
+    const since = boundaries[period];
+
+    let income = 0, expense = 0, count = 0;
+    transactions.forEach(t => {
+      const ts = Date.parse(t.timestamp);
+      if (since !== undefined && ts < since) return;
+      const amount = parseFloat(t.amount);
+      if (!Number.isFinite(amount)) return;
+      if (t.type === 'income') income += amount; else expense += amount;
+      count++;
     });
-    
-    filtered.forEach(t => t.type === 'income' ? income += parseFloat(t.amount) : expense += parseFloat(t.amount));
-    return { totalIncome: income, totalExpense: expense, balance: income - expense, transactionCount: filtered.length, period };
+
+    return { totalIncome: income, totalExpense: expense, balance: income - expense, transactionCount: count, period };
   }
   
   // --- 登录/注册页面 (HTML + JS) ---
